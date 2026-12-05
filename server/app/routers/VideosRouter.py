@@ -6,6 +6,7 @@ import pathlib
 import re
 from datetime import datetime
 from email.utils import parsedate
+from stat import S_ISREG
 from typing import Annotated, Any, Literal, cast
 
 import anyio
@@ -807,6 +808,7 @@ async def VideoAPI(
 )
 async def VideoDownloadAPI(
     recorded_program: Annotated[RecordedProgram, Depends(GetRecordedProgram)],
+    inline: Annotated[bool, Query(description='MP4 をブラウザで直接再生できる形式で返す。')] = False,
 ):
     """
     指定された録画番組に対応する録画ファイルをダウンロードする。<br>
@@ -829,8 +831,13 @@ async def VideoDownloadAPI(
     file_path = anyio.Path(recorded_program.recorded_video.file_path)
     filename = file_path.name
 
-    # 万が一ファイルが存在しない場合は明示的に 404 エラーを返す
-    if await file_path.is_file() is False:
+    # ファイルの存在確認と Range 応答用の情報を一度の stat で取得する。
+    # ネットワーク上の録画に対するファイル情報取得を重複させない。
+    try:
+        file_stat = await file_path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        file_stat = None
+    if file_stat is None or not S_ISREG(file_stat.st_mode):
         logging.error(
             f'[VideosRouter][VideoDownloadAPI] Recorded file was not found. '
             f'[video_id: {recorded_program.id}]'
@@ -849,11 +856,16 @@ async def VideoDownloadAPI(
         case _:
             media_type = 'application/octet-stream'
 
+    if inline and media_type != 'video/mp4':
+        raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, 'Inline playback is only available for MP4 recordings.')
+
     # 録画ファイルをダウンロードさせる
     return DisconnectAwareFileResponse(
         path = file_path,
         filename = filename,
         media_type = media_type,
+        stat_result = file_stat,
+        content_disposition_type = 'inline' if inline else 'attachment',
     )
 
 

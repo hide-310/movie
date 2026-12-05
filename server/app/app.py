@@ -28,10 +28,12 @@ from app.routers import (
     CapturesRouter,
     ChannelsRouter,
     DataBroadcastingRouter,
+    LiveServicesRouter,
     LiveStreamsRouter,
     MaintenanceRouter,
     NiconicoRouter,
     ProgramsRouter,
+    RecordingFoldersRouter,
     RecordingPresetsRouter,
     ReservationConditionsRouter,
     ReservationsRouter,
@@ -72,7 +74,9 @@ app = FastAPI(
 app.include_router(ChannelsRouter.router)
 app.include_router(ProgramsRouter.router)
 app.include_router(VideosRouter.router)
+app.include_router(RecordingFoldersRouter.router)
 app.include_router(SeriesRouter.router)
+app.include_router(LiveServicesRouter.router)
 app.include_router(LiveStreamsRouter.router)
 app.include_router(VideoStreamsRouter.router)
 app.include_router(ReservationsRouter.router)
@@ -250,8 +254,9 @@ async def Startup():
     # 録画フォルダ監視・メタデータ更新/同期タスクを開始
     ## 録画ファイルの量次第では録画ファイルの更新確認に時間がかかるため、非同期で実行する
     # ref: https://docs.astral.sh/ruff/rules/asyncio-dangling-task/
-    recorded_scan_task = RecordedScanTask()
-    await recorded_scan_task.start()
+    if CONFIG.video.auto_scan_recorded_folders:
+        recorded_scan_task = RecordedScanTask()
+        await recorded_scan_task.start()
 
     # キャプチャフォルダの一括スキャンと監視を開始する
     capture_scan_task = CaptureScanTask()

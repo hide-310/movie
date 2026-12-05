@@ -379,6 +379,7 @@ class _ServerSettingsTV(BaseModel):
 
 class _ServerSettingsVideo(BaseModel):
     recorded_folders: list[DirectoryPath] = []
+    auto_scan_recorded_folders: bool = True
     exclude_scan_paths: list[str] = []
     recorded_folders_polling_interval: Annotated[float, Field(ge=0.1, strict=True, allow_inf_nan=False)] = 5.0
 
