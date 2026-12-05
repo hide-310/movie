@@ -90,7 +90,7 @@ export default defineComponent({
             this.playerStore.offline_video = offline_video;
 
             // PlayerController を初期化
-            player_controller = new PlayerController('Video');
+            player_controller = new PlayerController('Video', this.$route.query.playback === 'direct');
             await player_controller.init();
         },
 

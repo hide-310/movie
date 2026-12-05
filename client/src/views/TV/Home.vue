@@ -6,12 +6,12 @@
             <div class="channels-container channels-container--home" :class="{'channels-container--loading': is_loading}">
                 <SPHeaderBar />
                 <div class="channels-tab">
-                    <div class="channels-tab__buttons" :style="{
-                        '--tab-length': Array.from(channelsStore.channels_list_with_pinned).length,
+                    <div ref="channels_tab_buttons" class="channels-tab__buttons" :style="{
                         '--active-tab-index': active_tab_index,
                     }">
                         <v-btn variant="flat" class="channels-tab__button"
-                            v-for="([channels_type,], index) in Array.from(channelsStore.channels_list_with_pinned)" :key="channels_type"
+                            v-for="(channels_type, index) in channel_tabs" :key="channels_type"
+                            :aria-pressed="active_tab_index === index"
                             @click="active_tab_index = index">
                             {{channels_type}}
                         </v-btn>
@@ -21,8 +21,7 @@
                 <Swiper class="channels-list" :space-between="32" :auto-height="true" :touch-start-prevent-default="false"
                     :observer="true" :observe-parents="true"
                     @swiper="swiper_instance = $event"
-                    @slide-change="active_tab_index = $event.activeIndex"
-                    v-show="Array.from(channelsStore.channels_list_with_pinned).length > 0">
+                    @slide-change="active_tab_index = $event.activeIndex">
                     <SwiperSlide v-for="[channels_type, channels] in Array.from(channelsStore.channels_list_with_pinned)" :key="channels_type">
                         <div class="channels" :class="`channels--tab-${channels_type} channels--length-${channels.length}`">
                             <router-link v-ripple class="channel" draggable="false"
@@ -98,15 +97,11 @@
                             </div>
                         </div>
                     </SwiperSlide>
+                    <SwiperSlide v-for="service in streaming_services" :key="service">
+                        <LiveServiceChannels v-if="channel_tabs[active_tab_index] === service"
+                            :service="service" @resize="swiper_instance?.updateAutoHeight()" />
+                    </SwiperSlide>
                 </Swiper>
-                <div class="channels-list pinned-container d-flex justify-center align-center w-100" style="flex-grow: 1;"
-                    v-if="Array.from(channelsStore.channels_list_with_pinned).length === 0">
-                    <div class="d-flex justify-center align-center flex-column">
-                        <h2>視聴可能なチャンネルが<br class="d-sm-none">ありません。</h2>
-                        <div class="mt-4 text-text-darken-1">前回チャンネルスキャンしたときに<br class="d-sm-none">受信可能なチャンネルを見つけられませんでした。</div>
-                        <div class="mt-1 text-text-darken-1">再度チャンネルスキャンを行ってください。</div>
-                    </div>
-                </div>
             </div>
         </main>
         <div v-ripple class="floating-button" @click="$router.push('/timetable/')">
@@ -128,6 +123,7 @@ import { defineComponent } from 'vue';
 import HeaderBar from '@/components/HeaderBar.vue';
 import Navigation from '@/components/Navigation.vue';
 import SPHeaderBar from '@/components/SPHeaderBar.vue';
+import LiveServiceChannels from '@/components/TV/LiveServiceChannels.vue';
 import Message from '@/message';
 import { ILiveChannel } from '@/services/Channels';
 import useChannelsStore from '@/stores/ChannelsStore';
@@ -140,6 +136,7 @@ export default defineComponent({
     components: {
         SPHeaderBar,
         HeaderBar,
+        LiveServiceChannels,
         Navigation,
         Swiper,
         SwiperSlide,
@@ -155,6 +152,8 @@ export default defineComponent({
 
             // 現在アクティブなタブ
             active_tab_index: 0 as number,
+
+            streaming_services: ['ABEMA', 'TVer'] as const,
 
             // Swiper のインスタンス
             swiper_instance: null as SwiperClass | null,
@@ -173,14 +172,34 @@ export default defineComponent({
     },
     computed: {
         ...mapStores(useChannelsStore, useSettingsStore, useToruCountStore),
+        channel_tabs() {
+            return [...this.channelsStore.channels_list_with_pinned.keys(), ...this.streaming_services];
+        },
     },
     watch: {
-        active_tab_index() {
+        channel_tabs(tabs, previous_tabs) {
+            const previous_tab = previous_tabs[this.active_tab_index];
+            const index = tabs.findIndex((tab) => tab === previous_tab);
+            this.active_tab_index = index >= 0 ? index : Math.max(0, tabs.indexOf('地デジ'));
+        },
+        async active_tab_index() {
             // content-visibility: auto の指定の関係でうまく計算されないことがある Swiper の autoHeight を強制的に再計算する
             this.swiper_instance?.updateAutoHeight();
             // 現在なアクティブなタブを Swiper 側に随時反映する
             // ローディング中のみスライドアニメーションを実行せずに即座に切り替える
             this.swiper_instance?.slideTo(this.active_tab_index, this.is_loading === true ? 0 : undefined);
+            await this.$nextTick();
+            const buttons = this.$refs.channels_tab_buttons as HTMLElement | undefined;
+            const active_button = buttons?.querySelector<HTMLElement>('[aria-pressed="true"]');
+            if (buttons && active_button) {
+                const left = active_button.offsetLeft;
+                const right = left + active_button.offsetWidth;
+                if (left < buttons.scrollLeft) {
+                    buttons.scrollLeft = left;
+                } else if (right > buttons.scrollLeft + buttons.clientWidth) {
+                    buttons.scrollLeft = right - buttons.clientWidth;
+                }
+            }
         }
     },
     // 開始時に実行
@@ -213,8 +232,9 @@ export default defineComponent({
 
         // この時点でピン留めされているチャンネルがないなら、タブを地デジタブに切り替える
         // ピン留めされているチャンネル自体はあるが、現在放送されていないため表示できない場合に備える
-        if (this.channelsStore.channels_list_with_pinned.get('ピン留め')?.length === 0) {
-            this.active_tab_index = 1;
+        if (this.channel_tabs[this.active_tab_index] === 'ピン留め' &&
+            this.channelsStore.channels_list_with_pinned.get('ピン留め')?.length === 0) {
+            this.active_tab_index = Math.max(0, this.channel_tabs.indexOf('地デジ'));
         }
 
         // content-visibility: auto の指定の関係でうまく計算されないことがある Swiper の autoHeight を強制的に再計算する
@@ -368,12 +388,14 @@ export default defineComponent({
             margin-right: auto;
             overflow-x: auto;
             overflow-y: clip;
+            scrollbar-width: none;
 
             .channels-tab__button {
                 display: flex;
                 align-items: center;
                 justify-content: center;
                 width: 98px;
+                flex: 0 0 98px;
                 height: 100%;
                 padding: 0;
                 border-radius: 2.5px;
@@ -387,7 +409,8 @@ export default defineComponent({
                     font-size: 15px;
                 }
                 @include smartphone-vertical {
-                    width: 90px;
+                    width: 72px;
+                    flex-basis: 72px;
                     font-size: 15px;
                 }
             }
@@ -396,7 +419,10 @@ export default defineComponent({
                 position: absolute;
                 left: 0;
                 bottom: 0;
-                width: calc(100% / var(--tab-length, 0));
+                width: 98px;
+                @include smartphone-vertical {
+                    width: 72px;
+                }
                 height: 3px;
                 background: rgb(var(--v-theme-primary));
                 transition: transform 0.3s cubic-bezier(0.25, 0.8, 0.5, 1);

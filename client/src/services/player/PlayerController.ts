@@ -60,6 +60,8 @@ const decoder_deinterlace_probe_promise: Promise<DecoderProbe | null> = (async (
  */
 class PlayerController {
 
+    private static readonly DIRECT_MP4_QUALITY = 'MP4 ダイレクト';
+
     // ライブ視聴: 低遅延モードオンでの再生バッファ (秒単位)
     // 0.9 秒程度余裕を持たせる
     private static readonly LIVE_PLAYBACK_BUFFER_SECONDS_LOW_LATENCY = 0.9;
@@ -95,6 +97,9 @@ class PlayerController {
 
     // ビデオ視聴: 通信失敗時の保存版への切り替えが重複して走っているか
     private is_offline_fallback_in_progress = false;
+
+    // 直接再生が失敗した場合、この視聴では再試行ループに入らないよう HLS へ切り替える。
+    private direct_mp4_failed = false;
 
     // setupPlayerContainerResizeHandler() で利用する ResizeObserver
     // 保持しておかないと disconnect() で ResizeObserver を止められない
@@ -135,7 +140,7 @@ class PlayerController {
      * コンストラクタ
      * 実際の DPlayer の初期化処理は await init() で行われる
      */
-    constructor(playback_mode: 'Live' | 'Video') {
+    constructor(playback_mode: 'Live' | 'Video', private readonly prefer_direct_mp4 = false) {
 
         // 再生モードをセット
         this.playback_mode = playback_mode;
@@ -503,6 +508,22 @@ class PlayerController {
                         recorded_video.container_format === 'MPEG-TS' &&
                         recorded_video.video_codec === 'MPEG-2'
                     );
+                    // ネイティブ再生が扱える MP4 は、再エンコードを待たずファイルの必要な範囲を直接読む。
+                    // 複数音声の切り替えが必要な録画は、従来の HLS で再生する。
+                    const codec = recorded_video.video_codec === 'H.264' ? 'avc1.640028' :
+                        recorded_video.video_codec === 'H.265' ? 'hvc1.1.6.L123.B0' : null;
+                    const audio_codec = recorded_video.primary_audio_codec === 'HE-AAC' ? 'mp4a.40.5' : 'mp4a.40.2';
+                    const can_play_direct_mp4 = this.direct_mp4_failed === false &&
+                        recorded_video.status === 'Recorded' && recorded_video.container_format === 'MPEG-4' &&
+                        recorded_video.secondary_audio_codec === null && codec !== null &&
+                        document.createElement('video').canPlayType(`video/mp4; codecs="${codec}, ${audio_codec}"`) === 'probably';
+                    if (can_play_direct_mp4) {
+                        qualities.push({
+                            name: PlayerController.DIRECT_MP4_QUALITY,
+                            type: 'normal',
+                            url: `${Utils.api_base_url}/videos/${player_store.recorded_program.id}/download?inline=true`,
+                        });
+                    }
                     if (is_original_quality_available === true) {
                         // オリジナル画質は常に画質リストの先頭に追加する
                         qualities.push({
@@ -530,7 +551,10 @@ class PlayerController {
                     // ビデオ視聴時はラジオは考慮しない
                     let default_quality: string;
                     // デフォルト画質に original が指定されている場合、非対応の録画番組を除き、デフォルト画質を "Original (MPEG-2)" に設定する
-                    if (this.quality_profile.video_streaming_quality === 'original') {
+                    if (can_play_direct_mp4 && this.prefer_direct_mp4 &&
+                        this.quality_profile_type === 'Wi-Fi' && this.quality_profile.video_data_saver_mode === false) {
+                        default_quality = PlayerController.DIRECT_MP4_QUALITY;
+                    } else if (this.quality_profile.video_streaming_quality === 'original') {
                         default_quality = is_original_quality_available === true ? 'Original (MPEG-2)' : original_quality_fallback;
                     } else {
                         // DPlayer は表示名と完全一致する画質を選ぶため、1080p-60fps のみ表示名へ変換する
@@ -544,7 +568,7 @@ class PlayerController {
                             // 明示的にオリジナル画質がデフォルト画質として指定されているが非対応の録画番組のとき、
                             // 通常の（内部的に再エンコードを挟む）最高画質に切り替える
                             default_quality = original_quality_fallback;
-                        } else {
+                        } else if (options.default_quality !== PlayerController.DIRECT_MP4_QUALITY || can_play_direct_mp4) {
                             default_quality = options.default_quality;
                         }
                     }
@@ -1715,7 +1739,7 @@ class PlayerController {
                             is_error_message: false,
                         });
                     });
-                } else if (this.player.type !== 'mpeg2toh264') {
+                } else if (this.player.type === 'hls') {
                     // 実はなぜか hls.js を使わずとも Safari では普通に Native HLS 再生できてしまうようなので、警告を出しつつ何もしない
                     // DPlayer 側の機能により、Native HLS 再生であっても字幕は表示される
                     console.warn('\u001b[31m[PlayerController] hls.js plugin not found. (Native HLS playback may be supported on Safari.)');
@@ -1757,6 +1781,17 @@ class PlayerController {
 
                     // DPlayer がすでに破棄されていれば何もしない
                     if (this.player === null) {
+                        return;
+                    }
+
+                    if (this.player.type === 'normal' && player_store.is_offline_playback === false) {
+                        if (this.direct_mp4_failed) return;
+                        this.direct_mp4_failed = true;
+                        player_store.event_emitter.emit('PlayerRestartRequired', {
+                            message: 'MP4 の直接再生に失敗したため、変換再生に切り替えます。',
+                            should_resume_quality: false,
+                            is_error_message: false,
+                        });
                         return;
                     }
 

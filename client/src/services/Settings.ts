@@ -131,6 +131,7 @@ export interface IServerSettings {
     };
     video: {
         recorded_folders: string[];
+        auto_scan_recorded_folders: boolean;
         exclude_scan_paths: string[];
         recorded_folders_polling_interval: number;
     };
@@ -164,6 +165,7 @@ export const IServerSettingsDefault: IServerSettings = {
     video: {
         recorded_folders: [],
         exclude_scan_paths: [],
+        auto_scan_recorded_folders: true,
         recorded_folders_polling_interval: 5.0,
     },
     capture: {

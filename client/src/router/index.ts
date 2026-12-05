@@ -37,6 +37,11 @@ const router = createRouter({
         {
             path: '/videos/',
             name: 'Videos Home',
+            component: () => import('@/views/Videos/FolderBrowser.vue'),
+        },
+        {
+            path: '/videos/recent',
+            name: 'Videos Recent',
             component: () => import('@/views/Videos/Home.vue'),
         },
         {
