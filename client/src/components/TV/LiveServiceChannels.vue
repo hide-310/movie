@@ -51,11 +51,11 @@
 
 <script setup lang="ts">
 
-import Hls, { type LoaderCallbacks, type LoaderConfiguration, type LoaderContext } from 'hls.js';
+import dashjs from 'dashjs';
 import mpegts from 'mpegts.js';
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 
-import { inspectABEMAPlaylist } from '@/services/player/ABEMAPlaylist';
+import { loadABEMAHighQualityChannels, type ABEMAHighQualityChannel } from '@/services/player/ABEMAHighQuality';
 import { currentABEMAProgramTitles, loadABEMAProgramGuide } from '@/services/player/ABEMAProgramGuide';
 import { IProgramDefault } from '@/services/Programs';
 import Utils, { dayjs, ProgramUtils } from '@/utils';
@@ -88,6 +88,7 @@ const previewReason = ref('');
 const abortController = new AbortController();
 
 const programGuide = shallowRef<Awaited<ReturnType<typeof loadABEMAProgramGuide>>>([]);
+const hqChannels = shallowRef<Map<string, ABEMAHighQualityChannel>>(new Map());
 const programClock = ref(dayjs().valueOf());
 let programClockTimer: number | undefined;
 let programGuideTimer: number | undefined;
@@ -128,158 +129,133 @@ async function loadABEMAChannels(): Promise<void> {
 }
 
 watch([videoElement, playbackAttempt], ([element], _, onCleanup) => {
-    if (element === null || selectedChannel.value === null) return;
-    playbackError.value = '';
+  if (element === null || selectedChannel.value === null) return;
+
+  playbackError.value = '';
+  playbackHeight.value = null;
+  previewLoading.value = false;
+  previewReason.value = '';
+
+  const channelId = encodeURIComponent(selectedChannel.value.id);
+  const video = element;
+  let dashPlayer: ReturnType<typeof dashjs.MediaPlayer> | null = null;
+  let previewPlayer: ReturnType<typeof mpegts.createPlayer> | null = null;
+  let playbackTimeout: number | undefined;
+
+  // ===== 240p（今までの処理をここにまとめる） =====
+  function playPreview(reason?: string): void {
+    if (reason) previewReason.value = reason;
+    playbackMode.value = 'preview';
     playbackHeight.value = null;
-    previewLoading.value = false;
-    previewReason.value = '';
-    const channelId = encodeURIComponent(selectedChannel.value.id);
-    const video = element;
-    const listeners = new AbortController();
-    let highQualityPlayer: Hls | null = null;
-    let previewPlayer: ReturnType<typeof mpegts.createPlayer> | null = null;
-    let playbackTimeout: number | undefined;
 
-    function reportPreviewError(message: string): void {
-        window.clearTimeout(playbackTimeout);
-        previewLoading.value = false;
-        playbackError.value = message;
-        const player = previewPlayer;
-        previewPlayer = null;
-        player?.destroy();
+    if (!mpegts.isSupported()) {
+      playbackError.value = 'このブラウザではプレビューを再生できません。ABEMAで開いてください。';
+      return;
     }
 
-    function monitorPlayback(): void {
-        window.clearTimeout(playbackTimeout);
-        if (highQualityPlayer !== null) {
-            playbackTimeout = window.setTimeout(() => {
-                fallbackToPreview('高画質の再生が時間内に始まらなかったため、240pに切り替えました。');
-            }, 10_000);
-        } else if (previewPlayer !== null) {
-            previewLoading.value = true;
-            playbackTimeout = window.setTimeout(() => {
-                reportPreviewError('240pプレビューの再生を開始できませんでした。');
-            }, 12_000);
-        }
-    }
-
-    function playPreview(): void {
-        playbackMode.value = 'preview';
-        playbackHeight.value = null;
-        if (!mpegts.isSupported()) {
-            playbackError.value = 'このブラウザではプレビューを再生できません。ABEMAで開いてください。';
-            return;
-        }
-        const player = mpegts.createPlayer({
-            type: 'mpegts',
-            isLive: true,
-            url: `${Utils.api_base_url}/live-services/abema/channels/${channelId}/mpegts`,
-        }, {
-            enableStashBuffer: false,
-            // HLS から届く映像は数秒単位で増えるため、ライブ端へシークすると再生バッファが枯れる。
-            liveBufferLatencyChasing: false,
-        });
-        previewPlayer = player;
-        player.on(mpegts.Events.ERROR, () => {
-            reportPreviewError('240pプレビューの再生に失敗しました。');
-        });
-        player.on(mpegts.Events.LOADING_COMPLETE, () => {
-            reportPreviewError('240pプレビューの配信が終了しました。');
-        });
-        player.attachMediaElement(video);
-        monitorPlayback();
-        player.load();
-        // MSE ソースを付け替えた後にも、ミュート状態で再生を開始する。
-        video.muted = true;
-        void video.play().catch((error: unknown) => {
-            if (previewPlayer !== player) return;
-            if (error instanceof DOMException && error.name === 'NotAllowedError') {
-                window.clearTimeout(playbackTimeout);
-                previewLoading.value = false;
-            }
-        });
-    }
-
-    video.addEventListener('playing', () => {
-        window.clearTimeout(playbackTimeout);
-        previewLoading.value = false;
-    }, { signal: listeners.signal });
-    video.addEventListener('waiting', () => {
-        if (!video.paused) monitorPlayback();
-    }, { signal: listeners.signal });
-
-    onCleanup(() => {
-        listeners.abort();
-        window.clearTimeout(playbackTimeout);
-        highQualityPlayer?.destroy();
-        highQualityPlayer = null;
-        previewPlayer?.destroy();
-        previewPlayer = null;
+    const player = mpegts.createPlayer({
+      type: 'mpegts',
+      isLive: true,
+      url: `${Utils.api_base_url}/live-services/abema/channels/${channelId}/mpegts`,
+    }, {
+      enableStashBuffer: false,
+      liveBufferLatencyChasing: false,
     });
 
-    if (!Hls.isSupported()) {
-        previewReason.value = 'このブラウザでは高画質の再生に対応していません。';
-        playPreview();
-        return;
-    }
+    previewPlayer = player;
+    player.on(mpegts.Events.ERROR, () => {
+      playbackError.value = '240pプレビューの再生に失敗しました。';
+      player.destroy();
+      previewPlayer = null;
+    });
+    player.attachMediaElement(video);
+    previewLoading.value = true;
+    player.load();
+    video.muted = true;
+    void video.play().catch(() => {});
+  }
 
-    function fallbackToPreview(reason: string): void {
-        const player = highQualityPlayer;
-        if (player === null) return;
-        highQualityPlayer = null;
-        player.destroy();
-        previewReason.value = reason;
-        playPreview();
-    }
+  // ===== 高画質（ここが新規） =====
+  function playHighQuality(): void {
+    const hq = hqChannels.value.get(selectedChannel.value!.id);
 
-    const protectedReason = '高画質配信には専用の鍵が必要なため、240pに切り替えました。';
-    const unavailableReason = '高画質配信を読み込めなかったため、240pに切り替えました。';
-
-    class ClearPlaylistLoader extends Hls.DefaultConfig.loader {
-        override load(context: LoaderContext, config: LoaderConfiguration, callbacks: LoaderCallbacks<LoaderContext>): void {
-            if (context.type === 'key') {
-                queueMicrotask(() => fallbackToPreview(protectedReason));
-                return;
-            }
-            if (!['manifest', 'level', 'audioTrack', 'subtitleTrack'].includes(context.type)) {
-                super.load(context, config, callbacks);
-                return;
-            }
-            super.load(context, config, {
-                ...callbacks,
-                onSuccess(response, stats, loadedContext, networkDetails) {
-                    const playlist = typeof response.data === 'string' ? inspectABEMAPlaylist(response.data) : 'invalid';
-                    if (playlist !== 'clear') {
-                        queueMicrotask(() => fallbackToPreview(playlist === 'protected' ? protectedReason : unavailableReason));
-                        return;
-                    }
-                    callbacks.onSuccess(response, stats, loadedContext, networkDetails);
-                },
-            });
-        }
+    // 鍵やURLがなければ240pへ
+    if (!hq || Object.keys(hq.clearkeys).length === 0) {
+      playPreview('高画質用の情報が無いため、240pに切り替えました。');
+      return;
     }
 
     playbackMode.value = 'checking';
-    const player = new Hls({ loader: ClearPlaylistLoader, emeEnabled: false });
-    highQualityPlayer = player;
-    monitorPlayback();
-    player.on(Hls.Events.FRAG_BUFFERED, () => {
-        playbackMode.value = 'high';
+
+    const player = dashjs.MediaPlayer().create();
+    dashPlayer = player;
+
+    player.setProtectionData({
+      'org.w3.clearkey': {
+        clearkeys: hq.clearkeys,
+        priority: 0,
+      },
     });
-    player.on(Hls.Events.ERROR, (_, data) => {
-        if (data.fatal) queueMicrotask(() => fallbackToPreview(unavailableReason));
+
+    player.on(dashjs.MediaPlayer.events.ERROR, () => {
+      if (dashPlayer !== player) return;
+      player.reset();
+      dashPlayer = null;
+      playPreview('高画質の再生に失敗したため、240pに切り替えました。');
     });
-    player.loadSource(`https://linear-abematv.akamaized.net/channel/${channelId}/playlist.m3u8`);
-    player.attachMedia(element);
+
+    player.on(dashjs.MediaPlayer.events.PLAYBACK_PLAYING, () => {
+      playbackMode.value = 'high';
+      previewLoading.value = false;
+      window.clearTimeout(playbackTimeout);
+    });
+
+    player.initialize(video, hq.mpdUrl, true);
+    video.muted = true;
+    void video.play().catch(() => {});
+
+    // 12秒待っても始まらなければ240p
+    playbackTimeout = window.setTimeout(() => {
+      if (playbackMode.value === 'checking' && dashPlayer === player) {
+        player.reset();
+        dashPlayer = null;
+        playPreview('高画質の開始が遅かったため、240pに切り替えました。');
+      }
+    }, 12_000);
+  }
+
+  // 画面を閉じた・チャンネルを変えたときの掃除
+  onCleanup(() => {
+    window.clearTimeout(playbackTimeout);
+    if (dashPlayer) {
+      dashPlayer.reset();
+      dashPlayer = null;
+    }
+    if (previewPlayer) {
+      previewPlayer.destroy();
+      previewPlayer = null;
+    }
+  });
+
+  // 最初は高画質を試す
+  playHighQuality();
 });
 
 watch([channels, selectedChannel, isLoading, playbackError, playbackMode, previewLoading, programTitles], async () => {
     await nextTick();
     emit('resize');
 });
+async function loadHQ(): Promise<void> {
+  try {
+    hqChannels.value = await loadABEMAHighQualityChannels(abortController.signal);
+  } catch {
+    // 高画質情報が取れなくても、240pは使えるので何もしない
+  }
+}
 onMounted(() => {
     if (props.service === 'ABEMA') {
         void loadABEMAChannels();
+        void loadHQ();                 // ← 追加
         void refreshABEMAProgramGuide();
         programClockTimer = window.setInterval(() => programClock.value = dayjs().valueOf(), 30 * 1000);
         programGuideTimer = window.setInterval(() => void refreshABEMAProgramGuide(), 15 * 60 * 1000);
